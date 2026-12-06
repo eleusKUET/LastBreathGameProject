@@ -100,14 +100,25 @@ void ALastBreathPlayerCharacter::RequestLocomotionToggle(ELastBreathToggle Toggl
 
 void ALastBreathPlayerCharacter::RequestGroundJump()
 {
-	if (JumpHandle.IsValid() && GetCharacterMovement()->IsMovingOnGround())
-	{
+	bJumpInputHeld = true;
+	if (!GetCharacterMovement()->IsMovingOnGround() || !CanJump()) { return; }
+	auto* Anim = Cast<ULastBreathAnimInstance>(GetMesh()->GetAnimInstance());
+	if (Anim && Anim->BeginJumpMontage(GetVelocity().Size2D())) { return; }
+	ActivateGroundJump();
+}
+
+bool ALastBreathPlayerCharacter::ActivateGroundJump()
+{
+	const bool Activated = Controller && JumpHandle.IsValid() && GetCharacterMovement()->IsMovingOnGround() &&
 		GetAbilitySystemComponent()->TryActivateAbility(JumpHandle);
-	}
+	bJumpStepPending = Activated;
+	return Activated;
 }
 
 void ALastBreathPlayerCharacter::ReleaseJump()
 {
+	bJumpInputHeld = false;
+	if (bJumpStepPending) { return; }
 	if (JumpHandle.IsValid()) { GetAbilitySystemComponent()->CancelAbilityHandle(JumpHandle); }
 }
 
@@ -207,6 +218,13 @@ void ALastBreathPlayerCharacter::MoveBlockedBy(const FHitResult& Impact)
 
 void ALastBreathPlayerCharacter::MovementUpdated(float DeltaSeconds, FVector PreviousLocation, FVector PreviousVelocity)
 {
+	// A tap released during anticipation still supplies one movement step of jump input.
+	if (bJumpStepPending)
+	{
+		bJumpStepPending = false;
+		if (!bJumpInputHeld) { ReleaseJump(); }
+	}
+
 	auto* Movement = GetCharacterMovement();
 	// An impact can also be a successful step or wall slide. Use the resolved speed after physics.
 	bGroundMovementBlocked = bHitGroundObstacle && Movement->IsMovingOnGround()
@@ -301,6 +319,8 @@ void ALastBreathPlayerCharacter::RemovePlayerMapping()
 		Subsystem->RemoveMappingContext(PlayerMapping);
 	}
 	MappedSubsystem.Reset();
+	if (auto* Anim = Cast<ULastBreathAnimInstance>(GetMesh()->GetAnimInstance())) { Anim->CancelJumpMontage(); }
+	bJumpStepPending = false;
 	ReleaseJump();
 	EndMove();
 }

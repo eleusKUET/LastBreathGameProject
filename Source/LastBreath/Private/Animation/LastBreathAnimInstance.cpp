@@ -2,6 +2,8 @@
 
 #include "Animation/AnimInstanceProxy.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/AnimMontage.h"
+#include "AnimNodes/AnimNode_Slot.h"
 #include "Animation/LastBreathOffsetRootBone.h"
 #include "Animation/LastBreathGroundLocomotion.h"
 #include "Animation/LastBreathGroundPrediction.h"
@@ -10,6 +12,8 @@
 #include "Player/LastBreathPlayerCharacter.h"
 #include "PoseSearch/AnimNode_PoseSearchHistoryCollector.h"
 #include "PoseSearch/PoseSearchDatabase.h"
+#include "PoseSearch/PoseSearchLibrary.h"
+#include "PoseSearch/PoseSearchSchema.h"
 #include "PoseSearch/PoseSearchTrajectoryLibrary.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -79,7 +83,10 @@ namespace
 			: FAnimInstanceProxy(Instance), Locomotion(Set)
 		{
 			RootOffset.Source.SetLinkNode(&Locomotion);
-			PoseHistory.Source.SetLinkNode(&RootOffset);
+			JumpSlot.SlotName = FName(TEXT("DefaultSlot"));
+			JumpSlot.bAlwaysUpdateSourcePose = true;
+			JumpSlot.Source.SetLinkNode(&RootOffset);
+			PoseHistory.Source.SetLinkNode(&JumpSlot);
 			PoseHistory.SamplingInterval = 0.0f;
 			PoseHistory.RootBoneRecoveryTime = 0.3f;
 			for (const TCHAR* BoneName : { TEXT("LeftFoot"), TEXT("RightFoot"), TEXT("Spine3"),
@@ -139,8 +146,32 @@ namespace
 				}
 				UpdateLastBreathGroundPrediction(*CMC, Trajectory, Sampling.NumHistorySamples);
 			}
-			Locomotion.ReadMovement(CMC);
+			Locomotion.ReadMovement(CMC, CastChecked<ULastBreathAnimInstance>(Instance)->GetMovingJumpFlightForLaunch());
 			RootOffset.bTrackingGroundMovement = Locomotion.IsTrackingGroundMovement();
+		}
+
+		UAnimSequence* SelectTakeoff(const UPoseSearchDatabase* Database, float& EntryTime) const
+		{
+			using namespace UE::PoseSearch;
+			if (!Database || !Database->GetNumAnimationAssets()) { return nullptr; }
+			const IPoseHistory* History = PoseHistory.GetPoseHistoryPtr();
+			if (History && Database->Schema && Database->GetNumAnimationAssets() > 1)
+			{
+				const UObject* AnimContext = GetAnimInstanceObject();
+				const FRole Role = Database->Schema->GetDefaultRole();
+				const UObject* Asset = Database;
+				const FSearchResult Match = UPoseSearchLibrary::MotionMatch(
+					MakeArrayView(&AnimContext, 1), MakeArrayView(&Role, 1), MakeArrayView(&History, 1),
+					MakeArrayView(&Asset, 1), {}, {}, {});
+				FPoseSearchBlueprintResult Result;
+				if (Result.InitFrom(Match, 1.f))
+				{
+					EntryTime = Result.SelectedTime;
+					return Cast<UAnimSequence>(Result.GetAnimationAssetForRole());
+				}
+			}
+			// A jump requested during editor indexing still gets its authored anticipation.
+			return Cast<UAnimSequence>(Database->GetAnimationAsset(0));
 		}
 
 		const FTransformTrajectory& GetTrajectory() const
@@ -157,6 +188,7 @@ namespace
 		virtual void GetCustomNodes(TArray<FAnimNode_Base*>& OutNodes) override
 		{
 			OutNodes.Add(&PoseHistory);
+			OutNodes.Add(&JumpSlot);
 			OutNodes.Add(&RootOffset);
 			OutNodes.Add(&Locomotion);
 		}
@@ -164,6 +196,7 @@ namespace
 
 	private:
 		FAnimNode_PoseSearchHistoryCollector PoseHistory;
+		FAnimNode_Slot JumpSlot;
 		FLastBreathOffsetRootBone RootOffset;
 		FLastBreathGroundLocomotion Locomotion;
 		FPoseSearchTrajectoryData TrajectoryData;
@@ -206,4 +239,123 @@ float ULastBreathAnimInstance::GetLocomotionClipTime() const
 bool ULastBreathAnimInstance::IsLocomotionClipMirrored() const
 {
 	return GetProxyOnGameThread<FLastBreathAnimInstanceProxy>().GetLocomotion().GetMirror();
+}
+
+UAnimSequenceBase* ULastBreathAnimInstance::GetJumpMontageClip() const
+{
+	return JumpMontage && Montage_IsActive(JumpMontage) ? JumpMontage->GetFirstAnimReference() : nullptr;
+}
+
+bool ULastBreathAnimInstance::BeginJumpMontage(float GroundSpeed)
+{
+	if (bWaitingForToeOff && Montage_IsPlaying(JumpMontage)) { return true; }
+	if (!LocomotionSet) { return false; }
+	const bool bMoving = GroundSpeed >= 20.f;
+	const auto& Air = LocomotionSet->Airborne;
+	float EntryTime = 0.f;
+	const auto* Database = bMoving ? Air.JogTakeoffEntries.Choose(
+		FLastBreathGroundLocomotion::ReadFootSeparation(GetSkelMeshComponent()), Air.MovingTakeoff) : Air.IdleTakeoff.Get();
+	auto* Clip = GetProxyOnGameThread<FLastBreathAnimInstanceProxy>().SelectTakeoff(Database, EntryTime);
+	if (!Clip) { return false; }
+	const auto* Pair = bMoving ? Air.JogHandoffs.Find(Clip) : nullptr;
+	if (bMoving && (!Pair || !Pair->Flight)) { return false; }
+	const float ToeOffTime = bMoving ? Pair->ToeOffTime : 0.25f;
+	const float StartTime = bMoving ? EntryTime : 0.13f;
+	if (ToeOffTime <= StartTime || ToeOffTime > Clip->GetPlayLength()) { return false; }
+
+	auto* Montage = UAnimMontage::CreateSlotAnimationAsDynamicMontage(Clip, TEXT("DefaultSlot"), 0.045f, 0.12f);
+	if (!Montage) { return false; }
+	FAnimNotifyEvent& ToeOff = Montage->Notifies.AddDefaulted_GetRef();
+	ToeOff.NotifyName = TEXT("JumpToeOff");
+	ToeOff.Link(Montage, ToeOffTime);
+	// Keep the final push-off pose until the movement step confirms launch.
+	Montage->bEnableAutoBlendOut = !bMoving;
+	// The shared push-off was calibrated at 2.25x for a 560 cm/s jog.
+	// Scale with approach speed while keeping slow walks responsive.
+	const float TakeoffRate = bMoving ? FMath::Clamp(2.25f * GroundSpeed / 560.f, 1.f, 2.75f) : 1.f;
+	if (Montage_Play(Montage, TakeoffRate, EMontagePlayReturnType::MontageLength, StartTime, false) <= 0.f) { return false; }
+	JumpMontage = Montage;
+	bWaitingForToeOff = true;
+	bIdleJumpMontage = !bMoving;
+	MovingJumpFlight = Pair ? Pair->Flight.Get() : nullptr;
+	bMontageWasAirborne = false;
+	return true;
+}
+
+void ULastBreathAnimInstance::AnimNotify_JumpToeOff()
+{
+	if (!bWaitingForToeOff) { return; }
+	bWaitingForToeOff = false;
+	auto* Player = Cast<ALastBreathPlayerCharacter>(TryGetPawnOwner());
+	if (!Player || !Player->ActivateGroundJump()) { CancelJumpMontage(); return; }
+	if (MovingJumpFlight) { return; }
+	const auto* Movement = Player->GetCharacterMovement();
+	const float FlightSeconds = 2.f * Movement->JumpZVelocity / FMath::Max(1.f, -Movement->GetGravityZ());
+	const float RemainingClip = 0.80f - Montage_GetPosition(JumpMontage);
+	Montage_SetPlayRate(JumpMontage, FMath::Clamp(RemainingClip / FlightSeconds, 0.25f, 2.f));
+}
+
+void ULastBreathAnimInstance::CancelJumpMontage()
+{
+	if (JumpMontage) { Montage_Stop(0.10f, JumpMontage); }
+	JumpMontage = nullptr;
+	MovingJumpFlight = nullptr;
+	bWaitingForToeOff = false;
+	bIdleJumpMontage = false;
+	bMontageWasAirborne = false;
+}
+
+void ULastBreathAnimInstance::NativePostEvaluateAnimation()
+{
+	Super::NativePostEvaluateAnimation();
+	const auto* Player = Cast<ALastBreathPlayerCharacter>(TryGetPawnOwner());
+	if (!Player || !LocomotionSet) { return; }
+	const auto& Node = GetProxyOnGameThread<FLastBreathAnimInstanceProxy>().GetLocomotion();
+	const auto* Database = Node.GetActiveDatabase();
+	const auto& Air = LocomotionSet->Airborne;
+	const bool Falling = Player->GetCharacterMovement()->IsFalling();
+
+	if (MovingJumpFlight && !bMontageWasAirborne)
+	{
+		// A short take can reach its held final pose in the same update as toe-off.
+		// IsPlaying becomes false there before queued notifies are dispatched.
+		if ((bWaitingForToeOff && Falling) || (!Falling && !Montage_IsActive(JumpMontage)))
+		{
+			CancelJumpMontage();
+		}
+		else if (!Falling) { return; }
+		else { bMontageWasAirborne = true; }
+	}
+
+	if (bIdleJumpMontage)
+	{
+		if (!Montage_IsPlaying(JumpMontage)) { CancelJumpMontage(); }
+		else if (!bMontageWasAirborne && !Falling) { return; }
+		else
+		{
+			bMontageWasAirborne |= Falling;
+			if (Database == Air.IdleTakeoff)
+			{
+				if (!Falling) { Montage_SetPlayRate(JumpMontage, 1.f); }
+				return;
+			}
+			CancelJumpMontage();
+		}
+	}
+
+	// Pose Search selects the source and entry time. Mirrored selections stay
+	// in the blend stack, which also supplies the source pose during blend-out.
+	const bool PlayFlight = (Database && Database == Node.GetPairedFlight()) ||
+		(Database && Database == Air.MovingFlight);
+	const bool PlayLanding = Air.IsLandingVariant(Database, Air.LandRun) || Air.IsLandingVariant(Database, Air.LandWalk) ||
+		Air.IsLandingVariant(Database, Air.LandSprint) || (Node.GetPairedFlight() && Air.IsStopLanding(Database));
+	auto* Clip = Cast<UAnimSequence>(Node.GetAnimAsset());
+	if ((!PlayFlight && !PlayLanding) || !Clip || Node.GetMirror())
+	{
+		if (JumpMontage) { CancelJumpMontage(); }
+		return;
+	}
+	if (JumpMontage && JumpMontage->GetFirstAnimReference() == Clip) { return; }
+	JumpMontage = PlaySlotAnimationAsDynamicMontage(Clip, TEXT("DefaultSlot"), 0.06f, 0.12f,
+		PlayFlight ? Node.GetFlightPlayRate() : 1.f, 1, -1.f, Node.GetAccumulatedTime());
 }

@@ -31,6 +31,7 @@ class LASTBREATH_API ALastBreathPlayerCharacter : public ALastBreathCharacterBas
 
 public:
 	ALastBreathPlayerCharacter();
+	bool ActivateGroundJump();
 	ELastBreathGait GetGroundGait(bool bCrouched, float GroundSpeed) const;
 	float GetGroundBrakingDeceleration(bool bCrouched, float GroundSpeed) const;
 	bool IsGroundMovementBlocked() const { return bGroundMovementBlocked; }
@@ -61,6 +62,8 @@ private:
 	FGameplayAbilitySpecHandle JumpHandle;
 	bool bHitGroundObstacle = false;
 	bool bGroundMovementBlocked = false;
+	bool bJumpStepPending = false;
+	bool bJumpInputHeld = false;
 	bool bWalkSelected = false;
 	bool bSprintSelected = false;
 	EStandRequest PendingStand = EStandRequest::None;

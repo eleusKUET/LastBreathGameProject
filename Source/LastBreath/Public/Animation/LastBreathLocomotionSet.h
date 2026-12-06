@@ -45,6 +45,36 @@ struct FLastBreathStanceDatabases
 };
 
 USTRUCT(BlueprintType)
+struct FLastBreathJumpHandoff
+{
+	GENERATED_BODY()
+	UPROPERTY(EditAnywhere, Category = "Jump")
+	TObjectPtr<UPoseSearchDatabase> Flight;
+	UPROPERTY(EditAnywhere, Category = "Jump", meta = (Units = "s"))
+	float ToeOffTime = 0.2f;
+};
+
+/** Entry databases partitioned by signed foot separation on HumanoidComplete. */
+USTRUCT(BlueprintType)
+struct FLastBreathFootEntries
+{
+	GENERATED_BODY()
+	UPROPERTY(EditAnywhere, Category = "Pose Search")
+	TObjectPtr<UPoseSearchDatabase> LeftLead;
+	UPROPERTY(EditAnywhere, Category = "Pose Search")
+	TObjectPtr<UPoseSearchDatabase> RightLead;
+
+	static constexpr float NeutralDistance = 5.f;
+
+	UPoseSearchDatabase* Choose(float Separation, UPoseSearchDatabase* Default) const
+	{
+		if (Separation > NeutralDistance && LeftLead) { return LeftLead; }
+		if (Separation < -NeutralDistance && RightLead) { return RightLead; }
+		return Default;
+	}
+};
+
+USTRUCT(BlueprintType)
 struct FLastBreathAirDatabases
 {
 	GENERATED_BODY()
@@ -52,6 +82,17 @@ struct FLastBreathAirDatabases
 	TObjectPtr<UPoseSearchDatabase> IdleTakeoff;
 	UPROPERTY(EditAnywhere, Category = "Jump")
 	TObjectPtr<UPoseSearchDatabase> MovingTakeoff;
+	UPROPERTY(EditAnywhere, Category = "Jump")
+	FLastBreathFootEntries JogTakeoffEntries;
+	UPROPERTY(EditAnywhere, Category = "Jump")
+	FLastBreathFootEntries JogStopEntries;
+
+	bool IsStopLanding(const UPoseSearchDatabase* Database) const
+	{
+		return Database && (Database == LandStill || Database == JogStopEntries.LeftLead || Database == JogStopEntries.RightLead);
+	}
+	UPROPERTY(EditAnywhere, Category = "Jump")
+	TMap<TObjectPtr<class UAnimSequence>, FLastBreathJumpHandoff> JogHandoffs;
 	UPROPERTY(EditAnywhere, Category = "Jump")
 	TObjectPtr<UPoseSearchDatabase> MovingFlight;
 	UPROPERTY(EditAnywhere, Category = "Jump")
@@ -64,6 +105,17 @@ struct FLastBreathAirDatabases
 	TObjectPtr<UPoseSearchDatabase> LandRun;
 	UPROPERTY(EditAnywhere, Category = "Jump")
 	TObjectPtr<UPoseSearchDatabase> LandSprint;
+
+	/** The authored moving recoveries start on the right toe. These versions start on the left. */
+	UPROPERTY(EditAnywhere, Category = "Jump")
+	TMap<TObjectPtr<UPoseSearchDatabase>, TObjectPtr<UPoseSearchDatabase>> LeftSupportLandings;
+
+	bool IsLandingVariant(const UPoseSearchDatabase* Active, UPoseSearchDatabase* Authored) const
+	{
+		if (!Active || !Authored) { return false; }
+		const auto* Alternate = LeftSupportLandings.Find(Authored);
+		return Active == Authored || (Alternate && Active == Alternate->Get());
+	}
 };
 
 UCLASS(BlueprintType)

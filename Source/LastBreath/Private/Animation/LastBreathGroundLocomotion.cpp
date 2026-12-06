@@ -12,6 +12,9 @@
 namespace
 {
 	constexpr float BlendTime = 0.2f;
+	// Toe contact and settled recovery in AN_Leap_FeetToFeet_Fd0cm.
+	constexpr float IdleJumpContact = 0.80f;
+	constexpr float IdleJumpRecovered = 1.60f;
 	constexpr float MovingJumpSpeed = 20.f;
 
 	ELastBreathGait ChooseGait(bool Crouched, float Speed, ELastBreathGait Previous)
@@ -33,21 +36,65 @@ namespace
 	}
 }
 
-void FLastBreathGroundLocomotion::ReadMovement(const UCharacterMovementComponent* Movement)
+float FLastBreathGroundLocomotion::ReadFootSeparation(const USkeletalMeshComponent* Mesh)
+{
+	// HumanoidComplete faces -Y. Measure the last evaluated pose in root space.
+	if (!Mesh) { return 0.f; }
+	const FVector Left = Mesh->GetSocketTransform(TEXT("LeftFoot"), RTS_Component).GetLocation();
+	const FVector Right = Mesh->GetSocketTransform(TEXT("RightFoot"), RTS_Component).GetLocation();
+	const FQuat Root = Mesh->GetSocketTransform(TEXT("root"), RTS_Component).GetRotation();
+	return Root.UnrotateVector(Right - Left).Y;
+}
+
+void FLastBreathGroundLocomotion::ReadMovement(const UCharacterMovementComponent* Movement, const UPoseSearchDatabase* MovingJumpFlight)
 {
 	const bool HadInput = bHasInput;
 	const bool PreviouslyCrouched = bCrouched;
 	const bool WasFalling = bFalling;
 	bGrounded = Movement && Movement->IsMovingOnGround();
 	bFalling = Movement && Movement->IsFalling();
+	if (bGrounded) { LaunchHeight = Movement->GetCharacterOwner()->GetActorLocation().Z; }
 	if (bFalling && !WasFalling)
 	{
 		// A walk-off has no successful character jump and goes straight to the fall search.
 		bJumpTakeoff = Movement->GetCharacterOwner()->JumpCurrentCount > 0;
-		bMovingTakeoff = Movement->Velocity.SizeSquared2D() > FMath::Square(MovingJumpSpeed);
+		PairedFlight = bJumpTakeoff ? MovingJumpFlight : nullptr;
+		TouchdownFootSeparation = 0.f;
+		bMovingTakeoff = PairedFlight || Movement->Velocity.SizeSquared2D() > FMath::Square(MovingJumpSpeed);
 		bLandingPending = false;
 	}
-	if (WasFalling && bGrounded && bHasTouchedGround) { bLandingPending = true; }
+	if (bFalling)
+	{
+		const float Gravity = -Movement->GetGravityZ();
+		const float VerticalSpeed = Movement->Velocity.Z;
+		HeightAboveLaunch = Movement->GetCharacterOwner()->GetActorLocation().Z - LaunchHeight;
+		if (Gravity > UE_SMALL_NUMBER)
+		{
+			SecondsToLaunchHeight = (VerticalSpeed + FMath::Sqrt(FMath::Max(0.f,
+				VerticalSpeed * VerticalSpeed + 2.f * Gravity * HeightAboveLaunch))) / Gravity;
+		}
+		else { SecondsToLaunchHeight = 0.f; }
+	}
+	if (PairedFlight && WasFalling && (bGrounded || (bFalling && Movement->Velocity.Z <= 0.f)))
+	{
+		// The flight ends with the ankles side by side. Retain the last distinct
+		// lead on descent through that neutral contact pose.
+		const float Separation = ReadFootSeparation(Movement->GetCharacterOwner()->GetMesh());
+		if (FMath::Abs(Separation) > FLastBreathFootEntries::NeutralDistance)
+		{
+			TouchdownFootSeparation = Separation;
+		}
+	}
+	if (WasFalling && bGrounded && bHasTouchedGround)
+	{
+		bLandingPending = true;
+		const auto* Mesh = Movement->GetCharacterOwner()->GetMesh();
+		// At the end of flight the ankles line up horizontally. Toe height
+		// distinguishes the supporting foot from the foot about to swing.
+		const float LeftZ = Mesh->GetSocketLocation(TEXT("LeftFootThumb1")).Z;
+		const float RightZ = Mesh->GetSocketLocation(TEXT("RightFootThumb1")).Z;
+		bLandedOnLeftToe = Phase == EPhase::Flight && LeftZ + 2.f < RightZ;
+	}
 	bHasTouchedGround = bHasTouchedGround || bGrounded || bJumpTakeoff;
 	bCrouched = Movement && Movement->IsCrouching();
 	const FVector Acceleration = Movement ? Movement->GetCurrentAcceleration() : FVector::ZeroVector;
@@ -67,12 +114,7 @@ void FLastBreathGroundLocomotion::ReadMovement(const UCharacterMovementComponent
 			if (bGrounded && Phase != EPhase::StanceChange)
 			{
 				// Read the outgoing blended pose before choosing a stationary transition.
-				// HumanoidComplete faces -Y in mesh space.
-				const auto* Mesh = Movement->GetCharacterOwner()->GetMesh();
-				const FVector Left = Mesh->GetSocketTransform(TEXT("LeftFoot"), RTS_Component).GetLocation();
-				const FVector Right = Mesh->GetSocketTransform(TEXT("RightFoot"), RTS_Component).GetLocation();
-				const FQuat Root = Mesh->GetSocketTransform(TEXT("root"), RTS_Component).GetRotation();
-				bRightFootForward = Root.UnrotateVector(Right - Left).Y < 0.0;
+				bRightFootForward = ReadFootSeparation(Movement->GetCharacterOwner()->GetMesh()) < 0.f;
 			}
 		}
 		return;
@@ -92,6 +134,8 @@ void FLastBreathGroundLocomotion::Reset()
 {
 	FAnimNode_BlendStack_Standalone::Reset();
 	ActiveDatabase = nullptr;
+	IdleReturnDatabase = nullptr;
+	PairedFlight = nullptr;
 	Phase = EPhase::Idle;
 	PhaseTime = 0.f;
 	bWasCrouched = bCrouched;
@@ -132,36 +176,53 @@ void FLastBreathGroundLocomotion::SelectAirPose(const FAnimationUpdateContext& C
 	const auto& Air = Set->Airborne;
 	if (bJumpTakeoff)
 	{
-		if (Search(Context, bMovingTakeoff ? Air.MovingTakeoff : Air.IdleTakeoff, EPhase::Takeoff))
+		// A settled idle can already be using a foot-specific database. A stationary
+		// stop tail still needs the normal stop-to-idle search over both leads.
+		const auto* ReturnIdle = Phase == EPhase::Idle ? ActiveDatabase : Set->StandingStopIdle.Get();
+		const auto PhaseAtLaunch = bMovingTakeoff ? EPhase::Flight : EPhase::Takeoff;
+		const auto* Database = PairedFlight ? PairedFlight : (bMovingTakeoff ? Air.MovingFlight.Get() : Air.IdleTakeoff.Get());
+		if (!Search(Context, Database, PhaseAtLaunch)) { return; }
+		IdleReturnDatabase = bMovingTakeoff ? nullptr : ReturnIdle;
+		bJumpTakeoff = false;
+		if (SecondsToLaunchHeight > UE_SMALL_NUMBER)
 		{
-			bJumpTakeoff = false;
+			const float ContactTime = bMovingTakeoff ? GetCurrentAssetLength() : IdleJumpContact;
+			FlightPlayRate = FMath::Clamp((ContactTime - GetAccumulatedTime()) / SecondsToLaunchHeight, 0.25f, 2.f);
+			UpdatePlayRate(FlightPlayRate);
 		}
 		return;
 	}
-	// Enter forward flight after push-off. A standing jump keeps its own rising pose.
-	// While descending, leave the authored flight before its baked foot contact.
-	if (Phase == EPhase::Takeoff)
-	{
-		if (bMovingTakeoff)
-		{
-			if (PhaseTime >= 0.14f) { Search(Context, Air.MovingFlight, EPhase::Flight); }
-			return;
-		}
-		if (PreviousVelocity.Z > 0.f) { return; }
-	}
-	if (Phase == EPhase::Flight && (PreviousVelocity.Z > 0.f || GetAccumulatedTime() + 0.10f < GetCurrentAssetLength())) { return; }
+	if (Phase == EPhase::Takeoff && GetAccumulatedTime() <= IdleJumpContact + Context.GetDeltaTime()) { return; }
+	if (Phase == EPhase::Flight && (PreviousVelocity.Z > 0.f || HeightAboveLaunch >= -5.f)) { return; }
 	if (Phase != EPhase::Fall) { Search(Context, Air.Falling, EPhase::Fall); }
 }
 
 void FLastBreathGroundLocomotion::SelectLanding(const FAnimationUpdateContext& Context)
 {
 	const auto& Air = Set->Airborne;
-	UPoseSearchDatabase* Landing = Air.LandStill;
+	if (Phase == EPhase::Takeoff && !bMovingTakeoff && !bHasInput &&
+		FMath::IsNearlyEqual(GetAccumulatedTime(), IdleJumpContact, 0.08f))
+	{
+		UpdatePlayRate(1.f);
+		Phase = EPhase::Land;
+		PhaseTime = 0.f;
+		bLandingPending = false;
+		return;
+	}
+	UPoseSearchDatabase* Landing = PairedFlight
+		? Air.JogStopEntries.Choose(TouchdownFootSeparation, Air.LandStill) : Air.LandStill.Get();
 	if (bHasInput && PreviousVelocity.SizeSquared2D() > FMath::Square(MovingJumpSpeed))
 	{
 		using G = ELastBreathGait;
 		Landing = Gait == G::StandSprint ? Air.LandSprint :
 			(Gait == G::StandRun ? Air.LandRun : Air.LandWalk);
+		if (bLandedOnLeftToe)
+		{
+			if (const auto* Alternate = Air.LeftSupportLandings.Find(Landing); Alternate && *Alternate)
+			{
+				Landing = Alternate->Get();
+			}
+		}
 	}
 	if (Search(Context, Landing, EPhase::Land)) { bLandingPending = false; }
 }
@@ -174,8 +235,32 @@ void FLastBreathGroundLocomotion::SelectPose(const FAnimationUpdateContext& Cont
 	const bool StanceChanged = bCrouched != bWasCrouched;
 	if (Phase == EPhase::Land && !StanceChanged)
 	{
+		if (ActiveDatabase == Set->Airborne.IdleTakeoff && !bHasInput && GetAccumulatedTime() < IdleJumpRecovered) { return; }
+		// Let the first recovery step transfer weight before searching the gait loop.
+		if (bHasInput && Gait == ActiveGait)
+		{
+			const auto& Air = Set->Airborne;
+			const float Time = GetAccumulatedTime();
+			if ((Air.IsLandingVariant(ActiveDatabase, Air.LandWalk) && Time < 0.30f) ||
+				(Air.IsLandingVariant(ActiveDatabase, Air.LandRun) && Time < 0.40f) ||
+				(Air.IsLandingVariant(ActiveDatabase, Air.LandSprint) && Time < 0.27f)) { return; }
+		}
+		if (PairedFlight && Set->Airborne.IsStopLanding(ActiveDatabase) && !bHasInput && !bCrouched)
+		{
+			// The trailing foot is still settling during the first recovery step.
+			if (GetAccumulatedTime() >= 0.80f) { Search(Context, Set->StandingStopIdle, EPhase::Idle); }
+			return;
+		}
 		if (PhaseTime < 0.16f) { return; }
-		if (!bHasInput) { PlayIdle(Context); return; }
+		if (!bHasInput)
+		{
+			if (ActiveDatabase == Set->Airborne.IdleTakeoff && IdleReturnDatabase && !bCrouched)
+			{
+				Search(Context, IdleReturnDatabase, EPhase::Idle);
+			}
+			else { PlayIdle(Context); }
+			return;
+		}
 		if (const auto* Row = Set->Gaits.Find(Gait)) { Search(Context, Row->Loop, EPhase::Loop); }
 		return;
 	}
@@ -259,7 +344,7 @@ void FLastBreathGroundLocomotion::SelectPose(const FAnimationUpdateContext& Cont
 	}
 }
 
-bool FLastBreathGroundLocomotion::Search(const FAnimationUpdateContext& Context, UPoseSearchDatabase* Database,
+bool FLastBreathGroundLocomotion::Search(const FAnimationUpdateContext& Context, const UPoseSearchDatabase* Database,
 	EPhase NextPhase, bool AllowContinuing)
 {
 	using namespace UE::PoseSearch;
@@ -294,6 +379,7 @@ bool FLastBreathGroundLocomotion::Search(const FAnimationUpdateContext& Context,
 		ActiveDatabase = Result.SelectedDatabase;
 		ActiveGait = Gait;
 		Phase = NextPhase;
+		FlightPlayRate = 1.f;
 		PhaseTime = 0.f;
 		const bool AirPhase = NextPhase == EPhase::Takeoff || NextPhase == EPhase::Flight ||
 			NextPhase == EPhase::Fall || NextPhase == EPhase::Land;
